@@ -140,7 +140,7 @@ def parse_request(ready, request, now):
         return ready
     body = _exact(request, ("version", "req_policy", "algorithm", "digest", "nonce", "cert_req"))
     version = _int(body["version"], 1, 3)
-    if version not in (1, 2):
+    if version != 1:
         _fail()
     req_policy = _text(body["req_policy"], 64)
     if OID.match(req_policy) is None:
@@ -182,14 +182,8 @@ def check_policy(parsed, token):
     policy = _text(body["policy"], 64)
     if OID.match(policy) is None:
         _fail()
-    if not policy.startswith(parsed["req_policy"]):
-        return {
-            "state": "skipped",
-            "stage": "policy",
-            "stages": list(STAGES[:1]),
-            "allowed": False,
-            "reason": "policy",
-        }
+    if policy != parsed["req_policy"]:
+        return _skip("policy", "policy")
     state = dict(parsed)
     state.update(
         {
@@ -211,12 +205,12 @@ def check_imprint(policied):
     algorithm = _text(body["algorithm"], 16)
     if algorithm not in policied["algorithms"]:
         _fail()
-    if algorithm != "sha256":
+    if algorithm != policied["algorithm"]:
         return _skip("imprint", "algorithm")
     digest = _text(body["digest"], 96)
     if HEX.match(digest) is None:
         _fail()
-    if len(digest) != len(policied["digest"]):
+    if len(digest) != DIGEST_LEN[algorithm] or digest != policied["digest"]:
         return _skip("imprint", "imprint")
     state = dict(policied)
     state.update({"state": "imprinted", "stage": "imprint", "stages": list(STAGES[:3])})
@@ -229,10 +223,10 @@ def check_tstinfo(imprinted):
         return imprinted
     token = imprinted["token"]
     gen_time = _int(token["gen_time"], 0, 10 ** 9)
-    if imprinted["now"] - gen_time > imprinted["skew"]:
+    if abs(imprinted["now"] - gen_time) > imprinted["skew"]:
         return _skip("tstinfo", "time")
     nonce = _text(token["nonce"], 16)
-    if len(nonce) != len(imprinted["nonce"]):
+    if nonce != imprinted["nonce"]:
         return _skip("tstinfo", "nonce")
     accuracy = _int(token["accuracy"], MIN_ACCURACY, MAX_ACCURACY)
     if accuracy > imprinted["max_accuracy"]:
@@ -256,13 +250,17 @@ def check_signature(stamped):
         return stamped
     token = stamped["token"]
     signature = _exact(token["signature"], ("algorithm", "key_id"))
-    if signature["algorithm"] not in ("sha256",):
+    if signature["algorithm"] not in stamped["algorithms"]:
         _fail()
     key_id = _text(signature["key_id"], 32)
     if key_id != stamped["tsa_key"]:
         return _skip("signature", "key")
     eku = token["eku"]
-    if not eku:
+    if not isinstance(eku, list):
+        _fail()
+    for item in eku:
+        _text(item, 32)
+    if "timeStamping" not in eku:
         return _skip("signature", "eku")
     serial = _int(token["serial"], 1, MAX_SERIAL)
     state = dict(stamped)
@@ -288,7 +286,7 @@ def accept_token(signed, history):
     entries = _items(history, 0, 32)
     for item in entries:
         _int(item, 1, MAX_SERIAL)
-    if entries and entries[-1] == signed["serial"]:
+    if signed["serial"] in entries:
         return _skip("accept", "replay")
     material = "{}|{}|{}".format(signed["policy"], signed["serial"], signed["gen_time"])
     digest = hashlib.sha256(material.encode("ascii")).hexdigest()[:24]
